@@ -2,8 +2,7 @@
 /*
  * gunyah_share_mod — standalone out-of-tree runtime-SHARE module for the
  * *upstream* gunyah driver. This copy (GKI6.6/) serves android15-6.6 AND
- * android16-6.12: their struct gunyah_vm is identical up to every field we
- * touch, so one source builds both. GKI6.1/ holds the sibling copy for the
+ * android16-6.12: one source builds both. GKI6.1/ holds the sibling copy for the
  * downstream gh_* driver. The directory says which driver a copy is for --
  * the file name is the same in both on purpose. Reproduces an in-tree
  * "SHARE_BLOB" ioctl without patching drivers/virt/gunyah.
@@ -19,13 +18,8 @@
  * (gunyah_vm_ioctl) is static; we expose our own /dev/gunyah_share char device
  * and take the VM fd as a request field. The RM RPC helpers
  * (gunyah_rm_mem_share/reclaim) are global but NOT EXPORT_SYMBOL, so we resolve
- * them via kallsyms. struct gunyah_vm is private; we read vmid/rm/vm_status by
- * BTF-verified byte offset (overridable via module params if a build shifts them).
- *
- * FRAGILE BY DESIGN: the offsets below were read out of a live 6.6.118-android15
- * vmlinux.btf and re-derived from the 6.12 source; every field we touch sits ahead
- * of everything 6.12 added, which is why one source serves both. Verify them
- * against the target vmlinux.btf before trusting this on another build.
+ * them via kallsyms. struct gunyah_vm is private; resolve its three offsets
+ * once at load time, from the running kernel's own BTF where available.
  */
 #define pr_fmt(fmt) "gunyah_share: " fmt
 
@@ -49,6 +43,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/scatterlist.h>
+#include <uapi/linux/btf.h>
 
 /* ---- UAPI (inlined; must match crosvm gunyah_sys bindings + l233 uapi) ---- */
 #define GHSM_IOCTL_TYPE 0x47 /* 'G' */
@@ -114,14 +109,17 @@ struct gunyah_rm_mem_parcel {
 #define GH_ALLOW_WRITE	(1u << 1)
 #define GH_ALLOW_EXEC	(1u << 2)
 
-/* struct gunyah_vm private-layout offsets (BTF vmlinux.btf, 6.6.118-android15;
- * unchanged on 6.12, whose additions all land after vm_status). */
-static int vmid_off      = 0;	/* u16 gunyah_vm.vmid   */
-static int rm_off        = 504;	/* struct gunyah_rm *gunyah_vm.rm */
-static int vm_status_off = 536;	/* enum gunyah_rm_vm_status gunyah_vm.vm_status */
+/* -1 means auto; even an explicit 0 must win over BTF. The read-only
+ * parameters report the effective byte offsets once the module is live. */
+static int vmid_off = -1;
+static int rm_off = -1;
+static int vm_status_off = -1;
 module_param(vmid_off, int, 0444);
 module_param(rm_off, int, 0444);
 module_param(vm_status_off, int, 0444);
+MODULE_PARM_DESC(vmid_off, "gunyah_vm.vmid byte offset (-1: auto)");
+MODULE_PARM_DESC(rm_off, "gunyah_vm.rm byte offset (-1: auto)");
+MODULE_PARM_DESC(vm_status_off, "gunyah_vm.vm_status byte offset (-1: auto)");
 
 /*
  * Namespace bit for the label we hand the RM.
@@ -182,6 +180,151 @@ static unsigned long lookup_name(const char *name)
 		unregister_kprobe(&kp);
 	}
 	return kln ? kln(name) : 0;
+}
+
+/* ---- struct gunyah_vm layout (init only; no sysfs or BPF KMI dependency) ---- */
+struct ghsm_layout {
+	int vmid, rm, vm_status;
+	u32 size;
+};
+
+/* Bytes following a btf_type. Never guess the stride of a new kind: one
+ * bad step would turn the rest of the type section into bogus records. */
+static int __init ghsm_btf_extra(u32 info)
+{
+	u32 n = BTF_INFO_VLEN(info);
+
+	switch (BTF_INFO_KIND(info)) {
+	case BTF_KIND_INT:		return sizeof(u32);
+	case BTF_KIND_ARRAY:		return sizeof(struct btf_array);
+	case BTF_KIND_STRUCT:
+	case BTF_KIND_UNION:		return n * sizeof(struct btf_member);
+	case BTF_KIND_ENUM:		return n * sizeof(struct btf_enum);
+	case BTF_KIND_ENUM64:		return n * sizeof(struct btf_enum64);
+	case BTF_KIND_FUNC_PROTO:	return n * sizeof(struct btf_param);
+	case BTF_KIND_VAR:		return sizeof(struct btf_var);
+	case BTF_KIND_DATASEC:		return n * sizeof(struct btf_var_secinfo);
+	case BTF_KIND_DECL_TAG:		return sizeof(struct btf_decl_tag);
+	case BTF_KIND_PTR:
+	case BTF_KIND_FWD:
+	case BTF_KIND_TYPEDEF:
+	case BTF_KIND_VOLATILE:
+	case BTF_KIND_CONST:
+	case BTF_KIND_RESTRICT:
+	case BTF_KIND_FUNC:
+	case BTF_KIND_FLOAT:
+	case BTF_KIND_TYPE_TAG:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int __init ghsm_btf_member(const struct btf_type *t, const char *str,
+				  u32 len, const char *name)
+{
+	const struct btf_member *m = (const void *)(t + 1);
+	u32 i;
+
+	for (i = 0; i < BTF_INFO_VLEN(t->info); i++, m++) {
+		if (m->name_off >= len)
+			return -EINVAL;
+		if (strcmp(str + m->name_off, name))
+			continue;
+		/* The high byte is a bitfield width only with kind_flag set.
+		 * For an ordinary member it is then zero, so no mask needed. */
+		if ((BTF_INFO_KFLAG(t->info) && BTF_MEMBER_BITFIELD_SIZE(m->offset)) ||
+		    !IS_ALIGNED(m->offset, 8))
+			return -EINVAL;
+		return m->offset / 8;
+	}
+	return -ENOENT;
+}
+
+static int __init ghsm_btf_layout(const struct btf_header *h, size_t len,
+				  struct ghsm_layout *vm)
+{
+	const char *p, *end, *str;
+
+	if (len < sizeof(*h) || h->magic != BTF_MAGIC || h->version != BTF_VERSION ||
+	    h->flags || h->hdr_len < sizeof(*h) || h->hdr_len > len)
+		return -EINVAL;
+	/* Both offsets are relative to the end of the (extensible) header. */
+	if (!IS_ALIGNED(h->hdr_len | h->type_off, 4) ||
+	    (u64)h->type_off + h->type_len > h->str_off || !h->str_len ||
+	    (u64)h->str_off + h->str_len > len - h->hdr_len)
+		return -EINVAL;
+	p = (const char *)h + h->hdr_len;
+	str = p + h->str_off;
+	if (str[0] || str[h->str_len - 1])	/* bounds every strcmp below */
+		return -EINVAL;
+	p += h->type_off;
+	end = p + h->type_len;
+	while (p < end) {
+		const struct btf_type *t = (const void *)p;
+		int extra;
+
+		if ((size_t)(end - p) < sizeof(*t) || t->name_off >= h->str_len)
+			return -EINVAL;
+		p += sizeof(*t);
+		extra = ghsm_btf_extra(t->info);
+		if (extra < 0 || extra > end - p)
+			return -EINVAL;
+		p += extra;
+		if (BTF_INFO_KIND(t->info) != BTF_KIND_STRUCT ||
+		    strcmp(str + t->name_off, "gunyah_vm"))
+			continue;
+		vm->size = t->size;
+		vm->vmid = ghsm_btf_member(t, str, h->str_len, "vmid");
+		vm->rm = ghsm_btf_member(t, str, h->str_len, "rm");
+		vm->vm_status = ghsm_btf_member(t, str, h->str_len, "vm_status");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static bool __init ghsm_offset_ok(int off, u32 width, u32 size)
+{
+	return off >= 0 && IS_ALIGNED(off, width) && (u32)off + width <= size;
+}
+
+static int __init ghsm_resolve_offsets(void)
+{
+	/* 6.6.118-android15 and stock 6.12 agree through vm_status. */
+	const struct ghsm_layout def = { .vmid = 0, .rm = 504, .vm_status = 536,
+					 .size = U32_MAX };
+	unsigned long start = lookup_name("__start_BTF");
+	unsigned long stop = lookup_name("__stop_BTF");
+	struct ghsm_layout vm;
+	int ret = -ENOENT;
+
+	if (start && stop > start && IS_ALIGNED(start, 4))
+		ret = ghsm_btf_layout((const void *)start, stop - start, &vm);
+	if (ret) {
+		pr_warn("no usable gunyah_vm BTF (%d); using defaults unless overridden\n", ret);
+		vm = def;
+	} else {
+		pr_info("BTF: gunyah_vm vmid=%d rm=%d vm_status=%d size=%u (%s defaults)\n",
+			vm.vmid, vm.rm, vm.vm_status, vm.size,
+			vm.vmid == def.vmid && vm.rm == def.rm && vm.vm_status == def.vm_status ?
+			"matches" : "differs from");
+	}
+	if (vmid_off == -1)
+		vmid_off = vm.vmid;
+	if (rm_off == -1)
+		rm_off = vm.rm;
+	if (vm_status_off == -1)
+		vm_status_off = vm.vm_status;
+	/* If the struct exists but a member is missing or incompatible, do
+	 * not silently mix a stale default into a known different layout. */
+	if (!ghsm_offset_ok(vmid_off, sizeof(u16), vm.size) ||
+	    !ghsm_offset_ok(rm_off, sizeof(void *), vm.size) ||
+	    !ghsm_offset_ok(vm_status_off, sizeof(u32), vm.size)) {
+		pr_err("invalid gunyah_vm offsets: vmid=%d rm=%d vm_status=%d\n",
+		       vmid_off, rm_off, vm_status_off);
+		return -EINVAL;
+	}
+	return 0;
 }
 
 /* ---- tracked live parcels (per (vm,label)) so we can reclaim + unpin ---- */
@@ -945,6 +1088,10 @@ MODULE_PARM_DESC(outstanding, "Live tracked-parcel table (read-only)");
 static int __init ghsm_init(void)
 {
 	int ret;
+
+	ret = ghsm_resolve_offsets();
+	if (ret)
+		return ret;
 	p_rm_mem_share = (void *)lookup_name("gunyah_rm_mem_share");
 	p_rm_mem_reclaim = (void *)lookup_name("gunyah_rm_mem_reclaim");
 	p_rm_get_vmid = (void *)lookup_name("gunyah_rm_get_vmid");
@@ -967,8 +1114,8 @@ static int __init ghsm_init(void)
 		return ret;
 	}
 	ghsm_dbg = debugfs_create_file("gh_share_probe", 0200, NULL, NULL, &gsp_fops);
-	pr_info("loaded v6/dmabuf+gup (share=%px reclaim=%px rm_ref=%d vmid_off=%d rm_off=%d)\n",
-		p_rm_mem_share, p_rm_mem_reclaim, !!p_rm_get, vmid_off, rm_off);
+	pr_info("loaded v6/dmabuf+gup (share=%px reclaim=%px rm_ref=%d vmid_off=%d rm_off=%d vm_status_off=%d)\n",
+		p_rm_mem_share, p_rm_mem_reclaim, !!p_rm_get, vmid_off, rm_off, vm_status_off);
 	return 0;
 }
 static void __exit ghsm_exit(void)
